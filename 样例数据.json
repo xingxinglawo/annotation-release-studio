@@ -1,0 +1,16 @@
+{
+  "dispatch": {
+    "actor": "dispatch",
+    "body": {
+      "sample": "mock-image-01",
+      "annotator": "annotator_a"
+    }
+  },
+  "states": [
+    "assigned",
+    "submitted",
+    "rework",
+    "submitted",
+    "accepted"
+  ]
+}
