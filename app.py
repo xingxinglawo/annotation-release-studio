@@ -1,10 +1,14 @@
 """Route synthetic annotation tasks through assignment, submission and two-person review."""
+from collections import defaultdict
 from contextlib import closing
 from enum import Enum
+import json
+from typing import Annotated
 import os
 import sqlite3
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Path as ApiPath, Response
 from pydantic import BaseModel, Field
+from delivery import build_manifest, canonical, compare_manifests, fingerprint, verify_manifest
 
 app = FastAPI()
 
@@ -32,6 +36,9 @@ def db():
             annotator TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS task_event (task_id INTEGER NOT NULL, version INTEGER NOT NULL,
             actor TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(task_id,version));
+        CREATE TABLE IF NOT EXISTS delivery (name TEXT PRIMARY KEY, manifest TEXT NOT NULL,
+            sha256 TEXT NOT NULL);
+
     """)
     return conn
 
@@ -84,3 +91,91 @@ def timeline(key:int, actor:Actor=Depends(actor_by_header)):
     with closing(db()) as conn:
         return [dict(row) for row in conn.execute(
             "SELECT version,actor,state FROM task_event WHERE task_id=? ORDER BY version",(key,))]
+
+
+ReleaseName = Annotated[str, ApiPath(pattern=r"^[a-z0-9][a-z0-9-]{0,47}$")]
+TaskId = Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]
+
+
+class DeliveryRequest(BaseModel):
+    task_ids: list[TaskId] = Field(min_length=1, max_length=200)
+    seed: str = Field(default="review-v1", min_length=1, max_length=48)
+    per_annotator: int = Field(default=1, strict=True, ge=1, le=25)
+
+
+def delivery_by_name(conn, release):
+    row = conn.execute("SELECT manifest,sha256 FROM delivery WHERE name=?", (release,)).fetchone()
+    if not row:
+        return None
+    try:
+        envelope = {"manifest": json.loads(row["manifest"]), "sha256": row["sha256"]}
+        if verify_manifest(envelope) and envelope["manifest"]["release"] == release:
+            return envelope
+    except (AttributeError, ValueError, KeyError, TypeError):
+        pass
+    raise HTTPException(500, "Stored delivery failed integrity verification")
+
+
+def require_delivery(conn, release):
+    envelope = delivery_by_name(conn, release)
+    if envelope is None:
+        raise HTTPException(404, "Delivery not found")
+    return envelope
+
+
+@app.put("/deliveries/{release}", status_code=201)
+def freeze_delivery(release: ReleaseName, request: DeliveryRequest, response: Response,
+                    actor: Actor = Depends(actor_by_header)):
+    if actor != Actor.reviewer:
+        raise HTTPException(403)
+    ids = sorted(set(request.task_ids))
+    with closing(db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = delivery_by_name(conn, release)
+        if existing:
+            saved = existing["manifest"]
+            if [row["id"] for row in saved["tasks"]] != ids or (saved["seed"], saved["per_annotator"]) != (
+                    request.seed, request.per_annotator):
+                raise HTTPException(409, "Delivery name already refers to another selection")
+            response.status_code = 200
+            return existing
+
+        params = ",".join("?" for _ in ids)
+        tasks = [dict(row) for row in conn.execute(
+            f"SELECT id,sample,annotator,state,version FROM task WHERE id IN ({params}) ORDER BY id", ids)]
+        missing = sorted(set(ids) - {row["id"] for row in tasks})
+        pending = [row["id"] for row in tasks if row["state"] != "accepted"]
+        if missing or pending:
+            raise HTTPException(409, {"missing_task_ids": missing, "unapproved_task_ids": pending})
+
+        events = defaultdict(list)
+        for row in conn.execute(f"""
+            SELECT task_id,version,actor,state FROM task_event
+            WHERE task_id IN ({params}) ORDER BY task_id,version
+            """, ids):
+            events[row["task_id"]].append({field: row[field] for field in ("version", "actor", "state")})
+        payload = build_manifest(release, tasks, events, request.per_annotator, request.seed)
+        digest = fingerprint(payload)
+        conn.execute("INSERT INTO delivery VALUES (?,?,?)", (release, canonical(payload).decode("utf-8"), digest))
+        return {"manifest": payload, "sha256": digest}
+
+
+@app.get("/deliveries/{release}")
+def download_delivery(release: ReleaseName, actor: Actor = Depends(actor_by_header)):
+    if actor not in {Actor.reviewer, Actor.dispatch}:
+        raise HTTPException(403)
+    with closing(db()) as conn:
+        envelope = require_delivery(conn, release)
+    return Response(canonical(envelope), media_type="application/json",
+                    headers={"Content-Disposition": f'attachment; filename="{release}.json"'})
+
+
+@app.get("/deliveries/{release}/diff")
+def delivery_diff(release: ReleaseName, base: str, actor: Actor = Depends(actor_by_header)):
+    if actor not in {Actor.reviewer, Actor.dispatch}:
+        raise HTTPException(403)
+    with closing(db()) as conn, conn:
+        conn.execute("BEGIN")
+        before = require_delivery(conn, base)["manifest"]
+        after = require_delivery(conn, release)["manifest"]
+    return compare_manifests(before, after)
